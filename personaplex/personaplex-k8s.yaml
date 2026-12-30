@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: personaplex}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: personaplex, namespace: personaplex}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: personaplex}}
+  template:
+    metadata:
+      labels: {app: personaplex}
+      annotations: {cluster-autoscaler.kubernetes.io/safe-to-evict: "false"}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: server
+        image: pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          nvidia-smi
+          pip install -q --no-cache-dir "https://github.com/NVIDIA/personaplex/archive/5eaf65760b25b076478166b62a7b84c44bb81124.tar.gz#subdirectory=moshi"
+          # Speedup: the server runs a second Mimi codec pass and discards its output; drop it
+          SRV=$(python -c "import moshi, os; print(os.path.join(moshi.__path__[0], 'server.py'))")
+          sed -i '/^ *_ = self\.other_mimi\./d' "$SRV" && python -m py_compile "$SRV"
+          echo "extra codec passes left: $(grep -c '_ = self.other_mimi\.' "$SRV" || true)"
+          python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
+          # Reach it with kubectl port-forward; the NetworkPolicy below blocks other pods
+          exec python -u -m moshi.server --host localhost --port 8998
+        envFrom:
+        - secretRef: {name: hf-token}
+        env:
+        - {name: NO_TORCH_COMPILE, value: "1"}
+        - {name: HF_HOME, value: /cache}
+        - {name: PYTORCH_CUDA_ALLOC_CONF, value: "expandable_segments:True"}
+        resources:
+          # Each GPU is shared as 4 slices. A container given all 4 sees no GPU here,
+          # so the server takes 1 and the hold-* containers below reserve the other 3.
+          requests: {cpu: "3", memory: 12Gi, nvidia.com/gpu: 1}
+          limits: {memory: 24Gi, nvidia.com/gpu: 1}
+        readinessProbe:
+          exec: {command: ["python", "-c", "import socket; socket.create_connection(('localhost', 8998), 2)"]}
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - {name: cache, mountPath: /cache}
+      - name: hold-1
+        image: registry.k8s.io/pause:3.10
+        resources:
+          requests: {cpu: 1m, memory: 8Mi, nvidia.com/gpu: 1}
+          limits: {memory: 32Mi, nvidia.com/gpu: 1}
+      - name: hold-2
+        image: registry.k8s.io/pause:3.10
+        resources:
+          requests: {cpu: 1m, memory: 8Mi, nvidia.com/gpu: 1}
+          limits: {memory: 32Mi, nvidia.com/gpu: 1}
+      - name: hold-3
+        image: registry.k8s.io/pause:3.10
+        resources:
+          requests: {cpu: 1m, memory: 8Mi, nvidia.com/gpu: 1}
+          limits: {memory: 32Mi, nvidia.com/gpu: 1}
+      volumes:
+      - name: cache
+        emptyDir: {sizeLimit: 40Gi}
+---
+# moshi.server ignores --host and listens on all interfaces, so block traffic from other pods.
+# kubectl port-forward still works.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: deny-ingress, namespace: personaplex}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
